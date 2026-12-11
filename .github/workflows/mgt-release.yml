@@ -1,0 +1,123 @@
+name: MGT Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag de release (ej. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          path: craft-fonts
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-i18n
+          ref: 9fa32aecf2759cd61bb216a958df68da619798f3
+          path: craft-i18n
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows x64 binary
+        working-directory: src
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_I18N_DIR: ${{ github.workspace }}/craft-i18n
+        run: cargo build --release --locked --bin cadcraft
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item src/target/release/cadcraft.exe dist/stage/cadcraft.exe
+          if (Test-Path src/assets) { Copy-Item src/assets dist/stage/assets -Recurse }
+          Compress-Archive -Path dist/stage/* -DestinationPath "cadcraft-mgt-windows-x64-portable.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: cadcraft-mgt-windows-x64-portable.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          path: craft-fonts
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-i18n
+          ref: 9fa32aecf2759cd61bb216a958df68da619798f3
+          path: craft-i18n
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build Universal macOS binary
+        working-directory: src
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_I18N_DIR: ${{ github.workspace }}/craft-i18n
+        run: |
+          cargo build --release --locked --bin cadcraft --target aarch64-apple-darwin
+          cargo build --release --locked --bin cadcraft --target x86_64-apple-darwin
+          mkdir -p "../dist/MGT CAD.app/Contents/MacOS" "../dist/MGT CAD.app/Contents/Resources"
+          lipo -create -output "../dist/MGT CAD.app/Contents/MacOS/cadcraft" \
+            "target/aarch64-apple-darwin/release/cadcraft" \
+            "target/x86_64-apple-darwin/release/cadcraft"
+          if [ -d assets ]; then cp -R assets "../dist/MGT CAD.app/Contents/Resources/"; fi
+          if [ -f "assets/app-icon/cadcraft.icns" ]; then cp "assets/app-icon/cadcraft.icns" "../dist/MGT CAD.app/Contents/Resources/app.icns"; fi
+          cat > "../dist/MGT CAD.app/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>MGT CAD</string>
+            <key>CFBundleDisplayName</key><string>MGT CAD</string>
+            <key>CFBundleIdentifier</key><string>com.mgtsoftwares.cadcraft</string>
+            <key>CFBundleExecutable</key><string>cadcraft</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.0.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          hdiutil create -volname "MGT CAD" -srcfolder "../dist/MGT CAD.app" -ov -format UDZO "../cadcraft-mgt-macos-universal.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: cadcraft-mgt-macos-universal.dmg
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    if: ${{ !cancelled() && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "MGT CAD ${{ inputs.tag || github.ref_name }}"
+          files: |
+            artifacts/**/*.zip
+            artifacts/**/*.dmg
